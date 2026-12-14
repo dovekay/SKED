@@ -154,7 +154,7 @@ pre.desc-block{background:#fff;border:1px solid rgba(0,0,0,.1);border-radius:4px
 <body>
 <div class="app">
   <header class="header">
-    <span class="header-version">Rev.261124</span>
+    <span class="header-version">Rev.261214</span>
     <div class="header-top">
       <span aria-hidden="true" style="font-size:20px">✈</span>
       <h1>KE SCHEDULE UPLOADER</h1>
@@ -174,7 +174,7 @@ pre.desc-block{background:#fff;border:1px solid rgba(0,0,0,.1);border-radius:4px
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 // ★ 여기에 Google Cloud Console에서 발급받은 클라이언트 ID를 입력하세요 ★
 const GOOGLE_CLIENT_ID = '786826547399-q5l3gviqeechjo9t21iup9psjaluakqo.apps.googleusercontent.com';
-const SCOPES = 'https://www.googleapis.com/auth/calendar https://www.googleapis.com/auth/calendar.readonly';
+const SCOPES = 'https://www.googleapis.com/auth/calendar.events https://www.googleapis.com/auth/calendar.calendarlist.readonly https://www.googleapis.com/auth/userinfo.email'; // 일정 관리 + 캘린더 목록 읽기 + 로그인 이메일 표시 (전체 캘린더 권한은 요청하지 않음)
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 // Constants
@@ -188,11 +188,43 @@ const ALLDAY_DISPLAY = {
 const TZ = Intl.DateTimeFormat().resolvedOptions().timeZone;
 const NAEHANG_SET = new Set(['ICN|PUS','PUS|ICN','ICN|TAE','TAE|ICN']); // 내항기 구간
 const BASE_AIRPORTS_SET = new Set(['ICN','GMP']);                        // 베이스 공항
-// 지상학술(Recurrent Ground School) 코드: COMRGS2(Common), 73RECGS2(기종) 등
-// 같은 날 여러 개가 있어도 종일 이벤트는 "RECGS{차수}" 하나로만 생성
-const GROUND_SCHOOL_RE = /^(COMRGS\d|\d{1,3}RECGS\d)$/;
-// JCRM(비행이 아닌 지상교육: RCRM/JCRM/EMER) - 같은 날 여러 개여도 DO처럼 종일 이벤트 1개만, Show Up/루트 없음
-const JCRM_CODES = new Set(['RCRM', 'JCRM', 'EMER']);
+// 시뮬레이터 훈련 코드 (73RECPC2, 73RECPT2, 737FFS5 등): Crew Roster Report에서 [rank, id, name] 구조로 나옴
+const TRAIN_RE = /^\d{1,3}(REC(PC|PT)|FFS)\d{1,2}$/;
+
+// ━━ 활동 코드 규칙 표 ━━
+// 달력에서 "비행/휴무/대기"가 아닌 활동 코드(UNKNOWN 타입)를 어떻게 다룰지 한 곳에서 정의.
+// 새 코드가 생기면 여기에 한 항목만 추가하면 됨 (파싱·이벤트 생성·입력 점검이 모두 이 표를 사용).
+//   id            : 규칙 이름
+//   test(code)    : 이 규칙에 해당하는 코드인지
+//   flightLike    : true면 "코드+공항 시간" 형식이 항공편 패턴과 우연히 일치하는 코드 → 비행으로 오인하지 않도록 UNKNOWN으로 재분류
+//   alldayTitle   : 종일 이벤트 제목 (생략하면 코드 그대로)
+//   collapseAllday: true면 같은 날 여러 개여도 종일 이벤트는 1개만 (Timed 이벤트는 코드마다 생성)
+const ACTIVITY_RULES = [
+  { id: 'JCRM',          // 비행이 아닌 지상교육: RCRM/JCRM/EMER → 종일 "JCRM" 1개 + 코드별 Timed
+    test: c => c === 'RCRM' || c === 'JCRM' || c === 'EMER', flightLike: true,
+    alldayTitle: () => 'JCRM', collapseAllday: true },
+  { id: 'GROUND_SCHOOL', // 지상학술: COMRGS2(Common), 73RECGS2(기종) → 종일 "RECGS{차수}" 1개 + 코드별 Timed
+    test: c => /^(COMRGS\d|\d{1,3}RECGS\d)$/.test(c),
+    alldayTitle: c => 'RECGS' + c.slice(-1), collapseAllday: true },
+  { id: 'SIM_TRAINING',  // 시뮬레이터 훈련: 크루 리스트 + Show Up(스케줄 시각 그대로)
+    test: c => TRAIN_RE.test(c) },
+  { id: 'MISC',          // 알려진 기타 활동: 종일 이벤트로 등록
+    test: c => c === 'ALV' || c === 'ALM' || c === 'UNION' || c === 'BLOCK' },
+];
+function findActivityRule(code) { return ACTIVITY_RULES.find(r => r.test(code)) || null; }
+// 입력 점검용: 알려진 해외 공항 코드 (여기에도 KOREAN_AIRPORTS에도 없으면 "처음 보는 공항"으로 경고)
+const KNOWN_INTL_AIRPORTS = new Set((
+  'NRT HND KIX NGO FUK CTS OKA KMJ KOJ HIJ TAK MYJ UKB ITM KMQ SDJ NGS OIT HKD AOJ ASJ HSG TOY KKJ ' +
+  'PEK PKX PVG SHA TSN CAN CSX TAO DLC SHE HRB CGO XIY WUH CTU CKG KMG NKG HGH XMN SZX HAK SYX TNA YNJ YNT WEH CGQ TYN SJW FOC NNG KWL LHW URC ' +
+  'HKG MFM TPE KHH TSA RMQ ' +
+  'BKK CNX HKT DMK SGN HAN DAD CXR PQC REP PNH VTE SIN KUL PEN BKI MNL CEB CRK DPS CGK SUB RGN MDL HPH ' +
+  'DEL BOM BLR MAA HYD CCU MLE CMB KTM DAC ' +
+  'ALA TAS UBN ULN FRU TSE GYD VVO SVO DME LED KHV IKT ' +
+  'SYD MEL BNE PER AKL CHC GUM SPN CNS ROR NAN ' +
+  'LAX SFO SEA PDX LAS JFK EWR ORD ATL DFW IAD IAH BOS MIA YVR YYZ HNL ANC SLC DTW MSP SAN PHX DEN YUL ' +
+  'LHR LGW CDG FRA AMS FCO MXP MAD BCN ZRH VIE PRG BUD IST WAW LIS VCE CPH ARN HEL ATH MUC BRU DUB OSL ' +
+  'DXB DOH AUH CAI NBO JNB TLV RUH JED BAH KWI AMM'
+).split(/\s+/));
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 // State
@@ -218,7 +250,8 @@ const state = {
   uploading: false,
   uploadLog: [],
   uploadDone: false,
-  uploadResults: { ok: 0, upd: 0, skip: 0, fail: 0 }
+  uploadResults: { ok: 0, upd: 0, tag: 0, skip: 0, del: 0, fail: 0 },
+  validation: { warn: [], info: [] }  // Step 2 자동 점검 결과
 };
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -356,8 +389,9 @@ function parseCalendarBlock(text, y, m, items, pendingSplits) {
     if (offM) { items.push({ date: ds, type: offM[1] }); continue; }
 
     const flM = l.match(/^([A-Z0-9]{2,6}[A-Z]?)([A-Z]{3})\s+(\d{2}:\d{2})\s*-\s*([A-Z]{3})\s+(\d{2}:\d{2})$/);
-    if (flM && JCRM_CODES.has(flM[1])) {
-      // RCRM/JCRM/EMER: "코드+공항" 형태가 항공편 패턴과 우연히 일치 → 지상교육(UNKNOWN)으로 재분류
+    const flRule = flM ? findActivityRule(flM[1]) : null;
+    if (flRule && flRule.flightLike) {
+      // 활동 코드 규칙(flightLike): "코드+공항" 형태가 항공편 패턴과 우연히 일치 → UNKNOWN으로 재분류
       items.push({ date: ds, type: 'UNKNOWN', rawCode: flM[1], start: flM[3], end: flM[5] });
       continue;
     }
@@ -413,7 +447,7 @@ function parseTextB(text) {
   const FN_RE   = /^[A-Z]{2,3}\d{1,4}[A-Z]?$/;
   // 시뮬레이터 훈련 코드 (73RECPC2, 73RECPT2, 737FFS5 등): A/C・Duty 컬럼 없이 [rank, id, name] 반복 구조
   // (때때로 이름 뒤에 737PCB 같은 Special Duty Code가 추가로 붙기도 함)
-  const TRAIN_RE = /^\d{1,3}(REC(PC|PT)|FFS)\d{1,2}$/;
+  // (TRAIN_RE는 파일 상단 전역 상수 사용)
   const RANK_LIKE_RE = /^[A-Z]{2,6}$/; // 순수 알파벳(CAP/FO/INT 등)만 rank로 인정 → 숫자 섞인 SDC(737PCB)와 구분
   const DATE_RE = /^\d{4}-\d{2}-\d{2}/;
   const CREW_RE = /^\d{5,}$/;
@@ -683,26 +717,8 @@ function buildEvents(merged, crewId, defaultRank, selfName) {
     ? `${selfName} (${crewId}, ${defaultRank})`
     : (crewId ? `${crewId} / ${defaultRank}` : '');
   const events = [];
-  const groundSchoolAlldayDates = new Set(); // RECGS 계열: 날짜당 종일 이벤트 1개만
-  const jcrmAlldayDates = new Set();          // JCRM 계열(RCRM/JCRM/EMER): 날짜당 종일 이벤트 1개만
-  // pre-compute show-ups: Trip 시작, 실제 레이오버(LO) 직후, 또는 Trip 경계(베이스 귀환 후 날짜 변경 등) 첫 비행에만 계산
-  // (자정만 넘기는 퀵턴은 LO가 없고 공항이 이어지므로 날짜가 바뀌어도 재계산하지 않음)
-  let inTrip = false, needsSu = true;
-  for (let k = 0; k < merged.length; k++) {
-    const it = merged[k];
-    if (it.type === 'FLIGHT') {
-      if (!inTrip) { inTrip = true; needsSu = true; }
-      if (isTripBreak(k > 0 ? merged[k-1] : null, it)) needsSu = true;
-      if (needsSu) {
-        it._su = calcShowUpForFlight(it, crewId);
-        needsSu = false;
-      }
-    } else if (it.type === 'LO') {
-      needsSu = true; // 레이오버 후 다음 비행은 새 Show Up
-    } else {
-      inTrip = false; needsSu = true;
-    }
-  }
+  const collapsedAllday = new Set(); // collapseAllday 규칙(JCRM, 지상학술): 규칙+날짜당 종일 이벤트 1개만
+  computeShowUps(merged, crewId); // Show Up 계산 (미리보기와 동일 함수)
 
   let i = 0;
   while (i < merged.length) {
@@ -733,31 +749,12 @@ function buildEvents(merged, crewId, defaultRank, selfName) {
 
     if (item.type === 'UNKNOWN') {
       const code = item.rawCode;
-
-      // JCRM 교육(RCRM/JCRM/EMER): 비행이 아닌 지상교육 → 종일 이벤트는 "JCRM" 1개만, 각 코드별 Timed 이벤트는 그대로 생성
-      if (JCRM_CODES.has(code)) {
-        if (!jcrmAlldayDates.has(item.date)) {
-          jcrmAlldayDates.add(item.date);
-          events.push({ type: 'allday', subtype: 'UNKNOWN', date: item.date, title: 'JCRM',
-            description: `JCRM
-
-${selfLabel}` });
-        }
-        if (item.start && item.end) {
-          events.push({ type: 'timed', subtype: 'UNKNOWN', date: item.date,
-            title: `${code} ${item.start} - ${item.end}`, start: item.start, end: item.end,
-            description: `${code} ${item.start} - ${item.end}
-
-${selfLabel}` });
-        }
-        i++; continue;
-      }
-
-      const isGroundSchool = GROUND_SCHOOL_RE.test(code);
-      // 종일 이벤트: 지상학술(RECGS 계열)은 같은 날 여러 개여도 "RECGS{차수}" 하나만 등록
-      if (!(isGroundSchool && groundSchoolAlldayDates.has(item.date))) {
-        const alldayTitle = isGroundSchool ? ('RECGS' + code.slice(-1)) : code;
-        if (isGroundSchool) groundSchoolAlldayDates.add(item.date);
+      const rule = findActivityRule(code);
+      // 종일 이벤트: 규칙에 따라 제목 변환/같은 날 중복 합치기 (JCRM, 지상학술)
+      const alldayTitle = rule && rule.alldayTitle ? rule.alldayTitle(code) : code;
+      const collapseKey = rule && rule.collapseAllday ? `${rule.id}|${item.date}` : null;
+      if (!(collapseKey && collapsedAllday.has(collapseKey))) {
+        if (collapseKey) collapsedAllday.add(collapseKey);
         events.push({ type: 'allday', subtype: 'UNKNOWN', date: item.date, title: alldayTitle,
           description: `${alldayTitle}
 
@@ -811,6 +808,7 @@ ${selfLabel}` });
       const tripSuStr = tripSu ? `\nShow Up: ${tripSu.display} (${tripSu.label})${tripSu.note ? '\n' + tripSu.note : ''}` : '';
       const tripTitle = `${tripStartTime.replace(':', '')} / ${route}`;
       events.push({ type: 'timed', subtype: 'TRIP',
+        tripKeyId: `${flights[0].date}:${flights[0].flightNum}`, // 이벤트 고유 키용 (Show Up/제목이 바뀌어도 유지)
         date: tripStartDate, start: tripStartTime,
         arrDate: tripEndDate, end: tripEndTime,
         title: tripTitle,
@@ -833,7 +831,29 @@ ${selfLabel}` });
     }
     i++;
   }
+  assignEventKeys(events);
   return events;
+}
+
+// 이벤트 고유 키: 제목/시간이 바뀌어도 "같은 이벤트"로 인식하기 위한 값 (구글 일정의 extendedProperties에 저장)
+//  - TRIP: 첫 비행의 날짜+편명 (Show Up이 바뀌어 제목/시작 시각이 달라져도 동일)
+//  - FLIGHT: 출발일+편명
+//  - 그 외 Timed(SBY/훈련 등): 날짜+코드(제목의 첫 단어), 종일: 날짜+제목
+//  - 같은 키가 겹치면(같은 날 같은 코드 2회 등) 등장 순서대로 #2, #3
+function assignEventKeys(events) {
+  const seen = {};
+  for (const ev of events) {
+    let base;
+    if (ev.subtype === 'TRIP') base = `T|TRIP|${ev.tripKeyId}`;
+    else {
+      const code = ev.subtype === 'FLIGHT' ? ev.flightNum
+        : ev.type === 'timed' ? (ev.title || '').split(' ')[0]
+        : ev.title;
+      base = `${ev.type === 'allday' ? 'A' : 'T'}|${ev.subtype}|${ev.date}|${code}`;
+    }
+    seen[base] = (seen[base] || 0) + 1;
+    ev.ekey = seen[base] > 1 ? `${base}#${seen[base]}` : base;
+  }
 }
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -863,6 +883,13 @@ function googleLogin() {
   client.requestAccessToken();
 }
 
+// 마지막으로 선택한 캘린더를 이 기기에 기억 (localStorage 사용 불가 환경에서는 조용히 무시)
+const CAL_STORAGE_KEY = 'ke_calendar_id';
+function selectCalendar(id) {
+  state.selectedCalendarId = id;
+  try { localStorage.setItem(CAL_STORAGE_KEY, id); } catch (e) {}
+}
+
 async function fetchCalendars() {
   try {
     const r = await fetch('https://www.googleapis.com/calendar/v3/users/me/calendarList', {
@@ -870,13 +897,15 @@ async function fetchCalendars() {
     });
     const data = await r.json();
     state.calendars = (data.items || []).filter(c => c.accessRole === 'owner' || c.accessRole === 'writer');
-    // 드롭다운의 "선택됨" 표시는 실제 캘린더 id와 비교하는데, 초기값이 문자열 'primary'라
-    // 목록의 실제 기본 캘린더 id(보통 사용자 이메일)와 일치하지 않아 화면 표시와 실제 업로드 대상이
-    // 어긋나는 문제가 있었음 → 목록을 받아온 직후 실제 기본 캘린더의 id로 동기화
-    if (state.selectedCalendarId === 'primary') {
-      const primaryCal = state.calendars.find(c => c.primary);
-      if (primaryCal) state.selectedCalendarId = primaryCal.id;
-    }
+    // 선택 우선순위: ① 마지막으로 선택해 둔 캘린더 ② 현재 선택값(목록에 있으면 유지)
+    //                ③ 실제 기본 캘린더의 id
+    // (초기값 'primary'는 목록의 실제 id(보통 이메일)와 달라서, 그대로 두면 화면 표시와 실제 업로드 대상이 어긋남)
+    let saved = null;
+    try { saved = localStorage.getItem(CAL_STORAGE_KEY); } catch (e) {}
+    const savedCal = saved && state.calendars.find(c => c.id === saved);
+    const primaryCal = state.calendars.find(c => c.primary);
+    if (savedCal) state.selectedCalendarId = savedCal.id;
+    else if (!state.calendars.some(c => c.id === state.selectedCalendarId) && primaryCal) state.selectedCalendarId = primaryCal.id;
   } catch (e) { state.calendars = []; }
 }
 
@@ -891,13 +920,16 @@ function googleLogout() {
 }
 
 function toGCalEvent(ev) {
+  // 앱이 만든 이벤트임을 표시하는 고유 키 (제목/시간이 바뀌어도 같은 이벤트를 찾기 위함)
+  const extendedProperties = { private: { keApp: KE_APP_TAG, keKey: ev.ekey || '' } };
   if (ev.type === 'allday') {
     const endDate = addDay(ev.endDate || ev.date);
     return {
       summary: ev.title,
       description: ev.description || '',
       start: { date: ev.date },
-      end: { date: endDate }
+      end: { date: endDate },
+      extendedProperties
     };
   } else {
     // timed event
@@ -909,100 +941,283 @@ function toGCalEvent(ev) {
       summary: ev.title,
       description: ev.description || '',
       start: { dateTime: startDT, timeZone: TZ },
-      end: { dateTime: endDT, timeZone: TZ }
+      end: { dateTime: endDT, timeZone: TZ },
+      extendedProperties
     };
   }
 }
 
+const KE_APP_TAG = 'ke-schedule';
+
+class AuthError extends Error {}
+
+// Google API 호출 공통 래퍼
+//  - 토큰 자동 첨부
+//  - 429 / 5xx / rate-limit 403 / 네트워크 오류는 지수 백오프로 재시도 (최대 5회)
+//  - 401(세션 만료)은 AuthError로 던져서 업로드를 안전하게 중단
+async function gfetch(url, opts = {}, maxRetry = 5) {
+  for (let attempt = 0; ; attempt++) {
+    let r;
+    try {
+      r = await fetch(url, { ...opts, headers: { ...(opts.headers || {}), Authorization: 'Bearer ' + state.accessToken } });
+    } catch (netErr) {
+      if (attempt >= maxRetry) throw netErr;
+      await sleep(Math.min(16000, 500 * 2 ** attempt));
+      continue;
+    }
+    if (r.status === 401) throw new AuthError('로그인 세션이 만료되었습니다');
+    let retriable = r.status === 429 || r.status >= 500;
+    if (r.status === 403) {
+      const j = await r.clone().json().catch(() => null);
+      const reason = (j && j.error && j.error.errors && j.error.errors[0] && j.error.errors[0].reason) || '';
+      if (/rateLimitExceeded|userRateLimitExceeded|quotaExceeded/i.test(reason)) retriable = true;
+    }
+    if (retriable && attempt < maxRetry) {
+      const ra = (parseInt(r.headers.get('Retry-After') || '0', 10) || 0) * 1000;
+      await sleep(Math.max(ra, Math.min(16000, 500 * 2 ** attempt)) + Math.random() * 300);
+      continue;
+    }
+    return r;
+  }
+}
+
+// 구글 이벤트의 시작 "날짜" (종일: date / 시간지정: dateTime의 날짜 부분)
+function evStartDay(e) {
+  if (!e || !e.start) return '';
+  return e.start.date || (e.start.dateTime || '').slice(0, 10);
+}
+
+// 업로드 대상 기간의 기존 일정을 한 번에(페이지 단위로) 조회
+// KST(+09:00) 자정 기준으로 범위를 잡고, 응답 시각도 TZ 기준으로 받아 비교가 어긋나지 않게 함
+async function listExistingEvents(calId, fromDate, toDate) {
+  const timeMin = encodeURIComponent(`${prevDay(fromDate)}T00:00:00+09:00`);
+  const timeMax = encodeURIComponent(`${addDay(toDate)}T00:00:00+09:00`);
+  const fields = encodeURIComponent('nextPageToken,items(id,summary,description,start,end,extendedProperties/private)');
+  const items = [];
+  let pageToken = '';
+  do {
+    const url = `https://www.googleapis.com/calendar/v3/calendars/${calId}/events?timeMin=${timeMin}&timeMax=${timeMax}` +
+      `&singleEvents=true&maxResults=2500&timeZone=${encodeURIComponent(TZ)}&fields=${fields}` +
+      (pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : '');
+    const r = await gfetch(url);
+    if (!r.ok) {
+      const err = await r.json().catch(() => ({}));
+      throw new Error((err.error && err.error.message) || ('HTTP ' + r.status));
+    }
+    const data = await r.json();
+    items.push(...(data.items || []));
+    pageToken = data.nextPageToken || '';
+  } while (pageToken);
+  return items;
+}
+
+// 업로드 계획 수립: 각 이벤트를 기존 일정과 매칭해서 create / update / skip 결정
+//  1순위: 고유 키(keKey) 일치  →  제목/시간이 바뀌었어도 같은 이벤트로 인식해 PATCH
+//  2순위: 키가 없는 기존(구버전으로 등록한) 일정 중 제목+날짜가 같은 것 → 키를 붙여서(adopt) 연결
+function planUpload(uploadEvs, existing) {
+  const keyed = new Map();
+  const legacyBySummary = new Map();
+  for (const e of existing) {
+    const priv = e.extendedProperties && e.extendedProperties.private;
+    if (priv && priv.keApp === KE_APP_TAG && priv.keKey) {
+      if (!keyed.has(priv.keKey)) keyed.set(priv.keKey, e);
+    } else {
+      const k = e.summary || '';
+      if (!legacyBySummary.has(k)) legacyBySummary.set(k, []);
+      legacyBySummary.get(k).push(e);
+    }
+  }
+  const used = new Set();
+  const plan = [];
+  for (const ev of uploadEvs) {
+    const body = toGCalEvent(ev);
+    let match = keyed.get(ev.ekey) || null;
+    let adopt = false;
+    if (match && used.has(match.id)) match = null;
+    if (!match) {
+      const titles = [ev.title];
+      const days = [ev.date];
+      if (ev.subtype === 'TRIP') {
+        // 구버전 Trip 제목(루트만, 예: ICN-NRT-ICN)도 같은 일정으로 인식
+        const route = ev.title.split(' / ').slice(1).join(' / ');
+        if (route) titles.push(route);
+        days.push(prevDay(ev.date));
+      }
+      outer: for (const t of titles) {
+        for (const cand of (legacyBySummary.get(t) || [])) {
+          if (used.has(cand.id)) continue;
+          if (!days.includes(evStartDay(cand))) continue;
+          if (!!(cand.start && cand.start.date) !== (ev.type === 'allday')) continue;
+          match = cand; adopt = true; break outer;
+        }
+      }
+    }
+    if (match) used.add(match.id);
+
+    const patch = {};
+    const changes = [];
+    if (match) {
+      if ((match.summary || '') !== body.summary) { patch.summary = body.summary; changes.push('title'); }
+      if ((match.description || '').trim() !== (body.description || '').trim()) { patch.description = body.description; changes.push('desc'); }
+      let timeChanged;
+      if (ev.type === 'allday') {
+        timeChanged = (match.start && match.start.date) !== body.start.date || (match.end && match.end.date) !== body.end.date;
+      } else {
+        const w = x => ((x && x.dateTime) || '').slice(0, 19);
+        timeChanged = w(match.start) !== body.start.dateTime.slice(0, 19) || w(match.end) !== body.end.dateTime.slice(0, 19);
+      }
+      if (timeChanged) { patch.start = body.start; patch.end = body.end; changes.push('time'); }
+      if (adopt) patch.extendedProperties = body.extendedProperties;
+    }
+    plan.push({ ev, body, match, adopt, patch, changes });
+  }
+  return { plan, keyed, used };
+}
+
+// 이번 업로드 범위(붙여넣은 달 ∩ 날짜 필터) 안에서, 앱이 만들었지만 이제 스케줄에 없는 일정 찾기
+function findStaleEvents(keyed, used, uploadEvs) {
+  let winFrom, winTo;
+  if (state.months && state.months.length) {
+    const f = state.months[0], l = state.months[state.months.length - 1];
+    winFrom = `${f.year}-${pad(f.month)}-01`;
+    winTo = `${l.year}-${pad(l.month)}-${pad(new Date(l.year, l.month, 0).getDate())}`;
+  } else {
+    const ds = uploadEvs.map(e => e.date).sort();
+    winFrom = ds[0]; winTo = ds[ds.length - 1];
+  }
+  if (state.filterFromDate && state.filterFromDate > winFrom) winFrom = state.filterFromDate;
+  return [...keyed.values()].filter(e => {
+    if (used.has(e.id)) return false;
+    const d = evStartDay(e);
+    return d >= winFrom && d <= winTo;
+  });
+}
+
 async function uploadToGCal() {
+  if (state.uploading) return;
   if (!state.accessToken) { alert('먼저 Google 계정에 로그인해주세요.'); return; }
   if (!state.events.length) { alert('등록할 이벤트가 없습니다.'); return; }
 
   state.uploading = true;
   state.uploadLog = [];
   state.uploadDone = false;
-  state.uploadResults = { ok: 0, upd: 0, skip: 0, fail: 0 };
+  state.uploadResults = { ok: 0, upd: 0, tag: 0, skip: 0, del: 0, fail: 0 };
   render();
 
   const calId = encodeURIComponent(state.selectedCalendarId);
-  const BATCH = 5; // polite rate limit
+  const R = state.uploadResults;
+  const log = m => state.uploadLog.push(m);
 
   // 날짜 필터 적용
   const uploadEvs = state.filterFromDate
     ? state.events.filter(ev => ev.date >= state.filterFromDate)
     : state.events;
 
-  for (let i = 0; i < uploadEvs.length; i++) {
-    const ev = uploadEvs[i];
-    const body = toGCalEvent(ev);
-
-    try {
-      // ── 중복 체크 ──
-      // KST(UTC+9) 기준 자정으로 검색 범위 설정 (UTC 사용 시 새벽 이벤트 누락 방지)
-      // KST 자정 = UTC 전날 15:00 이므로 하루 앞당겨 검색
-      const checkFrom = prevDay(ev.date) + 'T15:00:00Z'; // = ev.date 00:00 KST
-      const checkToBase = ev.arrDate || ev.endDate || ev.date;
-      const checkTo = checkToBase + 'T15:00:00Z';        // = checkToBase+1 00:00 KST
-      const searchUrl = `https://www.googleapis.com/calendar/v3/calendars/${calId}/events?q=${encodeURIComponent(ev.title)}&timeMin=${checkFrom}&timeMax=${checkTo}&singleEvents=true`;
-      const searchR = await fetch(searchUrl, { headers: { Authorization: 'Bearer ' + state.accessToken } });
-      const searchData = await searchR.json();
-      const existing = (searchData.items || []).find(e => e.summary === ev.title);
-
-      if (existing) {
-        // ── description 비교: 달라졌으면 PATCH로 업데이트 ──
-        const existingDesc = (existing.description || '').trim();
-        const newDesc = (body.description || '').trim();
-        if (existingDesc === newDesc) {
-          state.uploadResults.skip++;
-          state.uploadLog.push(`⏭  SKIP  ${ev.date} │ ${ev.title}`);
-        } else {
-          const patchR = await fetch(`https://www.googleapis.com/calendar/v3/calendars/${calId}/events/${existing.id}`, {
-            method: 'PATCH',
-            headers: { Authorization: 'Bearer ' + state.accessToken, 'Content-Type': 'application/json' },
-            body: JSON.stringify({ description: body.description })
-          });
-          if (patchR.ok) {
-            state.uploadResults.upd = (state.uploadResults.upd || 0) + 1;
-            state.uploadLog.push(`✏  UPD   ${ev.date} │ ${ev.title}`);
-          } else {
-            const err = await patchR.json();
-            state.uploadResults.fail++;
-            state.uploadLog.push(`✗  FAIL  ${ev.date} │ ${ev.title} (${err.error?.message || patchR.status})`);
-          }
-        }
-      } else {
-        const postR = await fetch(`https://www.googleapis.com/calendar/v3/calendars/${calId}/events`, {
-          method: 'POST',
-          headers: { Authorization: 'Bearer ' + state.accessToken, 'Content-Type': 'application/json' },
-          body: JSON.stringify(body)
-        });
-        if (postR.ok) {
-          state.uploadResults.ok++;
-          state.uploadLog.push(`✓  OK    ${ev.date} │ ${ev.title}`);
-        } else {
-          const err = await postR.json();
-          state.uploadResults.fail++;
-          state.uploadLog.push(`✗  FAIL  ${ev.date} │ ${ev.title} (${err.error?.message || postR.status})`);
-        }
-      }
-    } catch (e) {
-      state.uploadResults.fail++;
-      state.uploadLog.push(`✗  ERR   ${ev.date} │ ${ev.title} (${e.message})`);
-    }
-
-    // update progress UI every item
-    const pct = Math.round(((i + 1) / uploadEvs.length) * 100);
+  const updateProgressUI = (i) => {
+    const total = uploadEvs.length;
+    const pct = total ? Math.round(((i + 1) / total) * 100) : 100;
     const pb = document.getElementById('upload-progress');
     const pl = document.getElementById('upload-pct');
     const rl = document.getElementById('result-log');
+    const uc = document.getElementById('upload-count');
     if (pb) pb.style.width = pct + '%';
     if (pl) pl.textContent = pct + '%';
-    const uc = document.getElementById('upload-count');
-    if (uc) uc.textContent = `진행중... ${i + 1}/${uploadEvs.length}`;
+    if (uc) uc.textContent = `진행중... ${i + 1}/${total}`;
     if (rl) { rl.textContent = state.uploadLog.join('\n'); rl.scrollTop = rl.scrollHeight; }
+  };
 
-    // small delay every BATCH to avoid rate limiting
-    if ((i + 1) % BATCH === 0) await sleep(500);
+  try {
+    // ── 1) 기존 일정 한 번에 조회 ──
+    const uc0 = document.getElementById('upload-count');
+    if (uc0) uc0.textContent = '기존 일정 조회 중...';
+    const dates = uploadEvs.flatMap(ev => [ev.date, ev.arrDate || ev.endDate || ev.date]).sort();
+    const existing = await listExistingEvents(calId, dates[0], dates[dates.length - 1]);
+    const { plan, keyed, used } = planUpload(uploadEvs, existing);
+    const stale = findStaleEvents(keyed, used, uploadEvs);
+
+    // ── 2) 제목/시간 변경·삭제는 한 번 확인 ──
+    const risky = plan.filter(p => p.match && (p.changes.includes('title') || p.changes.includes('time')));
+    let applyRisky = true;
+    if (risky.length || stale.length) {
+      const fmtOld = e => `${evStartDay(e).slice(5)} ${e.summary || ''}`;
+      let msg = '기존 일정과 달라진 항목이 있습니다.\n';
+      if (risky.length) {
+        msg += `\n● 제목/시간 변경 ${risky.length}개\n` +
+          risky.slice(0, 8).map(p => `  ${fmtOld(p.match)}\n   → ${p.ev.title}`).join('\n') +
+          (risky.length > 8 ? `\n  …외 ${risky.length - 8}개` : '') + '\n';
+      }
+      if (stale.length) {
+        msg += `\n● 스케줄에서 사라진 일정 ${stale.length}개 (삭제)\n` +
+          stale.slice(0, 8).map(e => `  ${fmtOld(e)}`).join('\n') +
+          (stale.length > 8 ? `\n  …외 ${stale.length - 8}개` : '') + '\n';
+      }
+      msg += '\n[확인] 모두 적용   [취소] 새 일정 등록/설명 갱신만 진행하고 위 변경·삭제는 건너뜀';
+      applyRisky = confirm(msg);
+      if (!applyRisky) log('ℹ  변경/삭제 항목은 사용자 선택으로 건너뜀');
+    }
+
+    // ── 3) 실행 ──
+    for (let i = 0; i < plan.length; i++) {
+      const { ev, body, match, adopt, patch } = plan[i];
+      try {
+        if (!match) {
+          const postR = await gfetch(`https://www.googleapis.com/calendar/v3/calendars/${calId}/events`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
+          });
+          if (postR.ok) { R.ok++; log(`✓  OK    ${ev.date} │ ${ev.title}`); }
+          else {
+            const err = await postR.json().catch(() => ({}));
+            R.fail++; log(`✗  FAIL  ${ev.date} │ ${ev.title} (${(err.error && err.error.message) || postR.status})`);
+          }
+        } else {
+          const p = { ...patch };
+          if (!applyRisky) { delete p.summary; delete p.start; delete p.end; }
+          const keys = Object.keys(p);
+          if (!keys.length) {
+            R.skip++; log(`⏭  SKIP  ${ev.date} │ ${ev.title}`);
+          } else {
+            const patchR = await gfetch(`https://www.googleapis.com/calendar/v3/calendars/${calId}/events/${match.id}`, {
+              method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(p)
+            });
+            if (patchR.ok) {
+              if (adopt && keys.length === 1 && keys[0] === 'extendedProperties') { R.tag++; log(`🔗 LINK  ${ev.date} │ ${ev.title}`); }
+              else { R.upd++; log(`✏  UPD   ${ev.date} │ ${ev.title}${keys.includes('summary') || keys.includes('start') ? ' (제목/시간)' : ''}`); }
+            } else {
+              const err = await patchR.json().catch(() => ({}));
+              R.fail++; log(`✗  FAIL  ${ev.date} │ ${ev.title} (${(err.error && err.error.message) || patchR.status})`);
+            }
+          }
+        }
+      } catch (e) {
+        if (e instanceof AuthError) throw e;
+        R.fail++; log(`✗  ERR   ${ev.date} │ ${ev.title} (${e.message})`);
+      }
+      updateProgressUI(i);
+      if ((i + 1) % 10 === 0) await sleep(0); // 건너뛰기만 연속될 때도 화면이 갱신되도록 양보
+    }
+
+    // ── 4) 사라진 일정 삭제 (확인한 경우만) ──
+    if (applyRisky) {
+      for (const e of stale) {
+        try {
+          const delR = await gfetch(`https://www.googleapis.com/calendar/v3/calendars/${calId}/events/${e.id}`, { method: 'DELETE' });
+          if (delR.ok || delR.status === 410) { R.del++; log(`🗑 DEL   ${evStartDay(e)} │ ${e.summary || ''}`); }
+          else { R.fail++; log(`✗  FAIL  ${evStartDay(e)} │ 삭제 실패 ${e.summary || ''} (${delR.status})`); }
+        } catch (err) {
+          if (err instanceof AuthError) throw err;
+          R.fail++; log(`✗  ERR   삭제 실패 ${e.summary || ''} (${err.message})`);
+        }
+      }
+    }
+  } catch (e) {
+    if (e instanceof AuthError) {
+      log('✗  AUTH  로그인 세션이 만료되어 중단했습니다. 다시 로그인 후 등록을 누르면 이어서 진행됩니다(중복 없음).');
+      state.accessToken = null;
+      alert('Google 로그인 세션이 만료되어 등록을 중단했습니다.\n다시 로그인한 뒤 "등록"을 다시 누르면 이미 등록된 일정은 건너뛰고 이어서 진행됩니다.');
+    } else {
+      log(`✗  ERR   ${e.message}`);
+      alert('기존 일정 조회/등록 중 오류가 발생했습니다: ' + e.message);
+    }
   }
 
   state.uploading = false;
@@ -1154,33 +1369,102 @@ function goStep(n) {
 }
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-// Annotate merged items with show-up display
-// (한 번만 실행 — renderStep2에서 반복 변경하지 않도록)
+// Show Up 계산 (단일 함수: Step 2 미리보기와 이벤트 생성이 모두 이 함수를 사용)
+// 각 FLIGHT에 _su를 채움: 계산된 Show Up 객체 또는 null(연속편)
+//  - Trip 시작, 실제 레이오버(LO) 직후, Trip 경계(베이스 귀환 후 날짜 변경 등)의 첫 비행에만 계산
+//  - 자정만 넘기는 퀵턴은 LO가 없고 공항이 이어지므로 날짜가 바뀌어도 재계산하지 않음
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-function annotateShowUp(items) {
-  // buildEvents의 pre-compute와 동일: Trip 시작 또는 실제 레이오버(LO) 직후에만 쇼업 표시
-  // (자정만 넘기는 퀵턴은 LO가 없으므로 날짜가 바뀌어도 재계산하지 않음)
+function computeShowUps(items, crewId) {
   let inTrip = false, needsSu = true;
   for (let k = 0; k < items.length; k++) {
     const it = items[k];
     if (it.type === 'FLIGHT') {
       if (!inTrip) { inTrip = true; needsSu = true; }
-      if (isTripBreak(k > 0 ? items[k-1] : null, it)) needsSu = true;
-      if (needsSu) {
-        const su = calcShowUpForFlight(it, state.crewId);
-        it._suDisp = su.display;
-        it._suLabel = su.label;
-        needsSu = false;
-      } else {
-        it._suDisp = '(연속편)';
-        it._suLabel = '';
-      }
+      if (isTripBreak(k > 0 ? items[k - 1] : null, it)) needsSu = true;
+      if (needsSu) { it._su = calcShowUpForFlight(it, crewId); needsSu = false; }
+      else it._su = null;
     } else if (it.type === 'LO') {
-      needsSu = true;
+      needsSu = true; // 레이오버 후 다음 비행은 새 Show Up
     } else {
       inTrip = false; needsSu = true;
     }
   }
+}
+
+function escHtml(t) {
+  return String(t).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+// Step 2 자동 점검: 파싱은 조용히 틀릴 수 있어서, 의심되는 항목을 미리 알려줌
+//  warn = 확인이 필요한 항목, info = 참고용(정상일 가능성이 높음)
+function validateParsed(merged, flightsB, hasB) {
+  const warn = [], info = [];
+  const md = d => `${parseInt(d.slice(5, 7), 10)}/${parseInt(d.slice(8, 10), 10)}`;
+  const brief = (arr, n = 4) => arr.slice(0, n).join(', ') + (arr.length > n ? ` 외 ${arr.length - n}건` : '');
+  const flights = merged.filter(i => i.type === 'FLIGHT');
+
+  // 1) 처음 보는 공항 코드 (국내 공항이 목록에서 빠지면 국제선으로 잘못 계산됨 — CJJ 사례)
+  const unknownAp = {};
+  for (const f of flights) for (const ap of [f.dep, f.arr]) {
+    if (ap && !KOREAN_AIRPORTS.includes(ap) && !KNOWN_INTL_AIRPORTS.has(ap)) {
+      (unknownAp[ap] = unknownAp[ap] || []).push(`${f.flightNum} ${md(f.date)}`);
+    }
+  }
+  for (const [ap, list] of Object.entries(unknownAp)) {
+    warn.push(`처음 보는 공항 코드 ${ap} (${brief(list)}) — 국제선 기준으로 Show Up이 계산됩니다. 국내 공항이면 공항 목록에 추가가 필요해요.`);
+  }
+
+  // 2) 국내선 시간 이상 (출발·도착이 모두 국내 공항일 때만 — 해외는 현지시각이라 비교 불가)
+  for (const f of flights) {
+    if (!KOREAN_AIRPORTS.includes(f.dep) || !KOREAN_AIRPORTS.includes(f.arr)) continue;
+    const dep = Date.parse(`${f.date}T${f.depTime}:00Z`);
+    const arr = Date.parse(`${f.arrDate || f.date}T${f.arrTime}:00Z`);
+    const mins = (arr - dep) / 60000;
+    if (!(mins > 0)) warn.push(`${f.flightNum} ${md(f.date)}: 도착(${f.arrTime})이 출발(${f.depTime})보다 빠르거나 같습니다. 시각/날짜를 확인하세요.`);
+    else if (mins > 180) warn.push(`${f.flightNum} ${md(f.date)}: 국내선 비행시간이 ${Math.floor(mins / 60)}시간 ${mins % 60}분으로 비정상적으로 깁니다. 시각을 확인하세요.`);
+  }
+
+  // 3) 같은 날 같은 편명 중복
+  const cnt = {};
+  for (const f of flights) { const k = `${f.flightNum}|${f.date}`; cnt[k] = (cnt[k] || 0) + 1; }
+  const dups = Object.keys(cnt).filter(k => cnt[k] > 1).map(k => { const [fn, d] = k.split('|'); return `${fn} ${md(d)}`; });
+  if (dups.length) warn.push(`같은 날 같은 편명이 2번 이상 나옵니다: ${brief(dups)}`);
+
+  // 4) 크루리스트(입력창 B) 매칭
+  if (hasB) {
+    const noCrew = flights.filter(f => !(f.crew && f.crew.length)).map(f => `${f.flightNum} ${md(f.date)}`);
+    if (noCrew.length) warn.push(`크루리스트(입력창 B)에서 찾지 못한 비행 ${noCrew.length}개: ${brief(noCrew)} — 크루 정보/정확한 도착 시각이 빠집니다.`);
+    const aKeys = new Set(flights.map(f => `${f.flightNum}|${f.date}`));
+    merged.filter(i => i.type === 'UNKNOWN' && i.rawCode).forEach(i => aKeys.add(`${i.rawCode}|${i.date}`));
+    const bOnly = Object.keys(flightsB || {}).filter(k => !aKeys.has(k)).map(k => { const [fn, d] = k.split('|'); return `${fn} ${md(d)}`; });
+    if (bOnly.length) warn.push(`크루리스트에는 있지만 달력(입력창 A)에 없는 항목 ${bOnly.length}개: ${brief(bOnly)} — 월이 서로 맞는지 확인하세요.`);
+    if (!state.crewId) warn.push('크루리스트에서 내 Crew ID를 찾지 못했습니다. 상단 "이름 | ID | 기종 | 직급" 줄까지 복사됐는지 확인하세요.');
+  } else {
+    info.push('입력창 B(크루리스트)가 비어 있어 크루 리스트와 정확한 도착 시각은 반영되지 않습니다.');
+  }
+
+  // 5) 기타 활동 코드 (UNKNOWN)
+  const unk = {};
+  merged.filter(i => i.type === 'UNKNOWN').forEach(i => { const c = i.rawCode || ''; (unk[c] = unk[c] || []).push(i); });
+  const knownList = [];
+  for (const [code, its] of Object.entries(unk)) {
+    const dates = brief(its.map(i => md(i.date)), 3);
+    const rule = findActivityRule(code);
+    if (!/^[A-Z0-9_]{2,12}$/.test(code)) {
+      warn.push(`해석하지 못한 줄 "${code}" (${dates}) — 종일 이벤트로 등록됩니다. 달력 텍스트가 정상인지 확인하세요.`);
+    } else if (rule && rule.id === 'SIM_TRAINING') {
+      const noCrew = its.filter(i => !(i.crew && i.crew.length));
+      if (hasB && noCrew.length) warn.push(`훈련 ${code} (${dates}): 크루리스트에서 찾지 못했습니다.`);
+      else knownList.push(`${code} (${dates})`);
+    } else if (rule) {
+      knownList.push(`${code} ×${its.length} (${dates})`);
+    } else {
+      warn.push(`처음 보는 활동 코드 ${code} (${dates}) — 종일 이벤트로 등록됩니다${its.some(i => i.start) ? '(시간이 있어 Timed도 생성)' : ''}. 별도 처리가 필요한 코드인지 확인하세요.`);
+    }
+  }
+  if (knownList.length) info.push(`기타 활동(종일 이벤트로 등록): ${knownList.join(' · ')}`);
+
+  return { warn, info };
 }
 
 function doParseAndGo() {
@@ -1210,7 +1494,8 @@ function doParseAndGo() {
     state.selfName  = bResult.selfInfo.name;
   }
   state.merged = merge(state.parsedA, state.parsedB, state.crewId, state.actingRank);
-  annotateShowUp(state.merged);
+  computeShowUps(state.merged, state.crewId);
+  state.validation = validateParsed(state.merged, state.parsedB, !!state.textB.trim());
   state.step = 2;
   render();
 }
@@ -1219,7 +1504,7 @@ function doEventsAndGo() {
   state.events = buildEvents(state.merged, state.crewId, state.actingRank, state.selfName);
   state.uploadLog = [];
   state.uploadDone = false;
-  state.uploadResults = { ok: 0, upd: 0, skip: 0, fail: 0 };
+  state.uploadResults = { ok: 0, upd: 0, tag: 0, skip: 0, del: 0, fail: 0 };
   state.step = 3;
   render();
   window.scrollTo({ top: 0, behavior: 'auto' });
@@ -1239,12 +1524,12 @@ function renderStep1() {
 <div class="card">
   <h2>📅 달력 텍스트 — 입력창 A</h2>
   <div class="alert alert-info"><strong>Crew Web Portal</strong>의 <strong>My Schedule</strong> 페이지를 <strong>전체 선택(Ctrl+A)</strong> 후 <strong>복사(Ctrl+C)</strong>해서 아래에 붙여넣으세요.</div>
-  <textarea id="inp-a" rows="10" placeholder="여기에 붙여넣으세요...">${state.textA}</textarea>
+  <textarea id="inp-a" rows="10" placeholder="여기에 붙여넣으세요...">${escHtml(state.textA)}</textarea>
 </div>
 <div class="card">
   <h2>👥 Crew List 텍스트 — 입력창 B</h2>
   <div class="alert alert-info"><strong>Crew Roster Report</strong> 페이지에서 데이터를 <strong>html</strong>로 선택, <strong>Download</strong>를 클릭해서 나오는 화면을 <strong>전체 선택(Ctrl+A)</strong> 후 <strong>복사(Ctrl+C)</strong>해서 아래에 붙여넣으세요.</div>
-  <textarea id="inp-b" rows="10" placeholder="여기에 붙여넣으세요...">${state.textB}</textarea>
+  <textarea id="inp-b" rows="10" placeholder="여기에 붙여넣으세요...">${escHtml(state.textB)}</textarea>
 </div>
 <div class="actions">
   <button class="btn btn-primary" onclick="doParseAndGo()">파싱 및 결과 확인 →</button>
@@ -1252,20 +1537,35 @@ function renderStep1() {
 }
 
 // ── Step 2 ──
+function renderValidation() {
+  const v = state.validation || { warn: [], info: [] };
+  const infoHtml = v.info.length
+    ? `<details style="margin-bottom:10px;font-size:12px;color:#555"><summary style="cursor:pointer">참고 ${v.info.length}건</summary>${v.info.map(t => `<div style="margin:4px 0 0 14px">· ${escHtml(t)}</div>`).join('')}</details>`
+    : '';
+  if (!v.warn.length) {
+    return `<div class="alert alert-success" style="margin-bottom:6px">✓ 자동 점검: 확인이 필요한 항목이 없습니다</div>${infoHtml}`;
+  }
+  return `<div class="card" style="border-color:#ca8a04">
+  <h2>🔍 확인 필요 (${v.warn.length})</h2>
+  ${v.warn.map(w => `<div class="alert alert-warn">⚠ ${escHtml(w)}</div>`).join('')}
+  ${infoHtml}
+</div>`;
+}
+
 function renderStep2() {
   const items = state.merged;
-  // show-up data already annotated via annotateShowUp() in doParseAndGo()
+  // show-up data already computed via computeShowUps() in doParseAndGo()
 
   const rows = items.map(it => {
-    if (it.type === 'LO') return `<tr class="lo-row"><td>${fmtD(it.date)}</td><td><span class="badge badge-lo">LO</span></td><td colspan="5" style="color:#bbb">${it.airport} 체류</td></tr>`;
+    if (it.type === 'LO') return `<tr class="lo-row"><td>${fmtD(it.date)}</td><td><span class="badge badge-lo">LO</span></td><td colspan="5" style="color:#bbb">${escHtml(it.airport)} 체류</td></tr>`;
     const badgeCls = { FLIGHT:'badge-flight', DO:'badge-do', RDO:'badge-do', ADO:'badge-do', ATDO:'badge-do', HM_SBY:'badge-sby', AP_SBY:'badge-sby', RESERVE:'badge-reserve' }[it.type] || 'badge-lo';
     const disp = ALLDAY_DISPLAY[it.type] || it.type;
     if (it.type === 'FLIGHT') {
       return `<tr><td>${fmtD(it.date)}</td><td><span class="badge ${badgeCls}">FLIGHT</span></td>
-        <td class="font-mono" style="font-weight:600">${it.flightNum}</td>
-        <td>${it.dep} ${it.depTime}</td><td>${it.arr} ${it.arrTime}</td>
-        <td>${it.actingRank || '-'}</td>
-        <td class="font-mono" style="font-size:11px;color:${it._suDisp==='(연속편)'?'#888':'#0a2540'}">${it._suDisp || '-'}</td></tr>`;
+        <td class="font-mono" style="font-weight:600">${escHtml(it.flightNum)}</td>
+        <td>${escHtml(it.dep)} ${escHtml(it.depTime)}</td><td>${escHtml(it.arr)} ${escHtml(it.arrTime)}</td>
+        <td>${escHtml(it.actingRank || '-')}</td>
+        <td class="font-mono" style="font-size:11px;color:${it._su?'#0a2540':'#888'}">${it._su ? it._su.display : '(연속편)'}</td></tr>`;
     }
     return `<tr><td>${fmtD(it.date)}</td><td><span class="badge ${badgeCls}">${disp}</span></td><td colspan="5" style="color:#666">${disp}</td></tr>`;
   }).join('');
@@ -1273,7 +1573,7 @@ function renderStep2() {
   return `
 <div class="alert alert-info" style="margin-bottom:10px">
   📅 감지된 스케줄: <strong>${monthsLabel()}</strong>
-  <span style="opacity:0.7;font-size:11px"> (${state.detectedSource || '자동 감지'})</span>
+  <span style="opacity:0.7;font-size:11px"> (${escHtml(state.detectedSource || '자동 감지')})</span>
   &nbsp;|&nbsp; 다른 월이면
   <button class="btn btn-secondary btn-sm" onclick="state.step=1;render()">← 되돌아가기</button>
   후 수동 조정하세요.
@@ -1285,6 +1585,7 @@ function renderStep2() {
   <div class="summary-item"><span class="summary-num">${items.filter(i=>i.type==='RESERVE').length}</span><span class="summary-label">RESERVE</span></div>
   <div class="summary-item"><span class="summary-num">${items.filter(i=>i.type==='HM_SBY'||i.type==='AP_SBY').length}</span><span class="summary-label">SBY</span></div>
 </div>
+${renderValidation()}
 <div class="card">
   <h2>📋 파싱 결과</h2>
   <div style="overflow-x:auto">
@@ -1319,7 +1620,7 @@ function renderStep3() {
     for (let day = 1; day <= daysInMonth; day++) {
       const ds = `${y}-${pad(m)}-${pad(day)}`;
       const dayEvs = byDate[ds] || [];
-      const evHtml = dayEvs.slice(0, 3).map(ev => `<div class="cal-event ${evClass(ev)}">${ev.title.length > 17 ? ev.title.slice(0, 17) + '…' : ev.title}</div>`).join('');
+      const evHtml = dayEvs.slice(0, 3).map(ev => `<div class="cal-event ${evClass(ev)}">${escHtml(ev.title.length > 17 ? ev.title.slice(0, 17) + '…' : ev.title)}</div>`).join('');
       const more = dayEvs.length > 3 ? `<div class="font-mono" style="font-size:9px;color:#888">+${dayEvs.length - 3}</div>` : '';
       const sel = state.selectedDate === ds;
       cells += `<div class="cal-cell${sel ? ' selected' : ''}" onclick="selectDate('${ds}')">
@@ -1338,8 +1639,8 @@ function renderStep3() {
     detailHtml = `<div class="detail-panel">
       <h3>${fmtD(state.selectedDate)} — ${selEvs.length}개 이벤트</h3>
       ${selEvs.length ? selEvs.map(ev => `<div class="ev-detail-block">
-        <div class="ev-detail-title"><span class="badge ${evClass(ev)}" style="margin-right:5px">${ev.type === 'allday' ? 'ALL-DAY' : 'TIMED'}</span>${ev.title}</div>
-        ${ev.description ? `<pre class="desc-block">${ev.description}</pre>` : ''}
+        <div class="ev-detail-title"><span class="badge ${evClass(ev)}" style="margin-right:5px">${ev.type === 'allday' ? 'ALL-DAY' : 'TIMED'}</span>${escHtml(ev.title)}</div>
+        ${ev.description ? `<pre class="desc-block">${escHtml(ev.description)}</pre>` : ''}
       </div>`).join('') : '<p style="color:#888;font-size:12px">이벤트 없음</p>'}
     </div>`;
   }
@@ -1348,7 +1649,7 @@ function renderStep3() {
   const authBar = state.accessToken
     ? `<div class="auth-bar">
         <div class="auth-dot ok"></div>
-        <span class="auth-status-text">로그인됨: <span class="auth-user">${state.userEmail}</span></span>
+        <span class="auth-status-text">로그인됨: <span class="auth-user">${escHtml(state.userEmail)}</span></span>
         <button class="btn btn-danger btn-sm" onclick="googleLogout()">로그아웃</button>
        </div>`
     : `<div class="auth-bar">
@@ -1361,8 +1662,8 @@ function renderStep3() {
   const calSelector = state.accessToken && state.calendars.length
     ? `<div class="form-group" style="margin-bottom:10px">
         <label>등록할 캘린더</label>
-        <select id="cal-select" class="select-cal" onchange="state.selectedCalendarId=this.value">
-          ${state.calendars.map(c => `<option value="${c.id}" ${c.id === state.selectedCalendarId ? 'selected' : ''}>${c.summary}${c.primary ? ' (기본)' : ''}</option>`).join('')}
+        <select id="cal-select" class="select-cal" onchange="selectCalendar(this.value)">
+          ${state.calendars.map(c => `<option value="${escHtml(c.id)}" ${c.id === state.selectedCalendarId ? 'selected' : ''}>${escHtml(c.summary)}${c.primary ? ' (기본)' : ''}</option>`).join('')}
         </select>
        </div>` : '';
 
@@ -1385,7 +1686,7 @@ function renderStep3() {
     ).join('') + '</div>';
 
   // ── Upload progress / results ──
-  const done = state.uploadResults.ok + (state.uploadResults.upd||0) + state.uploadResults.skip + state.uploadResults.fail;
+  const done = state.uploadResults.ok + (state.uploadResults.upd||0) + (state.uploadResults.tag||0) + state.uploadResults.skip + state.uploadResults.fail;
   const pct = filteredCount ? Math.round((done / filteredCount) * 100) : 0;
   const uploadSection = (state.uploading || state.uploadDone) ? `
     <div style="margin-top:12px">
@@ -1394,9 +1695,9 @@ function renderStep3() {
       </div>
       <div class="progress-wrap"><div class="progress-bar" id="upload-progress" style="width:${pct}%"></div></div>
       ${state.uploadDone ? `<div class="alert alert-success" style="margin-top:8px">
-        완료: ✓ ${state.uploadResults.ok}개 등록 · ✏ ${state.uploadResults.upd||0}개 업데이트 · ⏭ ${state.uploadResults.skip}개 건너뜀 · ✗ ${state.uploadResults.fail}개 실패
+        완료: ✓ ${state.uploadResults.ok}개 등록 · ✏ ${state.uploadResults.upd||0}개 업데이트${state.uploadResults.tag ? ` · 🔗 ${state.uploadResults.tag}개 기존 일정 연결` : ''} · ⏭ ${state.uploadResults.skip}개 건너뜀${state.uploadResults.del ? ` · 🗑 ${state.uploadResults.del}개 삭제` : ''} · ✗ ${state.uploadResults.fail}개 실패
       </div>` : ''}
-      <div class="result-log" id="result-log">${state.uploadLog.join('\n')}</div>
+      <div class="result-log" id="result-log">${escHtml(state.uploadLog.join('\n'))}</div>
     </div>` : '';
 
   // ── Event list tab bar ──
@@ -1466,8 +1767,8 @@ function renderEventList(evs) {
       <div class="ev-date">${fmtD(ev.date)}</div>
       <div class="ev-badge-wrap"><span class="badge ${evClass(ev)}">${ev.type === 'allday' ? 'ALL-DAY' : 'TIMED'}</span></div>
       <div class="ev-info">
-        <div class="ev-title">${ev.title}</div>
-        ${ev.showUp ? `<div class="ev-showup">SHOW UP: ${ev.showUp} (${ev.showUpLabel})</div>` : ''}
+        <div class="ev-title">${escHtml(ev.title)}</div>
+        ${ev.showUp ? `<div class="ev-showup">SHOW UP: ${escHtml(ev.showUp)} (${escHtml(ev.showUpLabel)})</div>` : ''}
       </div>
     </div>`).join('');
 }
