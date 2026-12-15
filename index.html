@@ -154,7 +154,7 @@ pre.desc-block{background:#fff;border:1px solid rgba(0,0,0,.1);border-radius:4px
 <body>
 <div class="app">
   <header class="header">
-    <span class="header-version">Rev.261214</span>
+    <span class="header-version">Rev.261215</span>
     <div class="header-top">
       <span aria-hidden="true" style="font-size:20px">✈</span>
       <h1>KE SCHEDULE UPLOADER</h1>
@@ -179,7 +179,9 @@ const SCOPES = 'https://www.googleapis.com/auth/calendar.events https://www.goog
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 // Constants
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-const KOREAN_AIRPORTS = ['GMP','ICN','CJU','PUS','TAE','KWJ','RSU','YNY','WJU','HIN','MPK','USN','KUV','CJJ','KPO'];
+// 국내 공항: 대한항공 CrewLink 공항 목록의 "Domestic" 그룹 그대로 (여기에 없으면 국제선으로 계산됨)
+// (JDG=정석, MWX=무안, SSN=성남, KPO=포항, CJJ=청주, KUV=군산, YNY=양양, WJU=원주, HIN=사천, USN=울산)
+const KOREAN_AIRPORTS = ['CJJ','CJU','GMP','HIN','ICN','JDG','KPO','KUV','KWJ','MWX','PUS','RSU','SSN','TAE','USN','WJU','YNY'];
 const RANK_ORDER = ['CAP','FO','PUR','CS','CA'];
 const ALLDAY_DISPLAY = {
   'HM_SBY':'Home ST-BY','AP_SBY':'Airport ST-BY',
@@ -212,18 +214,27 @@ const ACTIVITY_RULES = [
     test: c => c === 'ALV' || c === 'ALM' || c === 'UNION' || c === 'BLOCK' },
 ];
 function findActivityRule(code) { return ACTIVITY_RULES.find(r => r.test(code)) || null; }
-// 입력 점검용: 알려진 해외 공항 코드 (여기에도 KOREAN_AIRPORTS에도 없으면 "처음 보는 공항"으로 경고)
+// 입력 점검용: 알려진 해외 공항 코드 — 대한항공 CrewLink 취항 공항 목록 (Domestic 제외)
+// 여기에도 KOREAN_AIRPORTS에도 없는 코드는 "처음 보는 공항"으로 경고 (계산은 국제선 기준)
 const KNOWN_INTL_AIRPORTS = new Set((
-  'NRT HND KIX NGO FUK CTS OKA KMJ KOJ HIJ TAK MYJ UKB ITM KMQ SDJ NGS OIT HKD AOJ ASJ HSG TOY KKJ ' +
-  'PEK PKX PVG SHA TSN CAN CSX TAO DLC SHE HRB CGO XIY WUH CTU CKG KMG NKG HGH XMN SZX HAK SYX TNA YNJ YNT WEH CGQ TYN SJW FOC NNG KWL LHW URC ' +
-  'HKG MFM TPE KHH TSA RMQ ' +
-  'BKK CNX HKT DMK SGN HAN DAD CXR PQC REP PNH VTE SIN KUL PEN BKI MNL CEB CRK DPS CGK SUB RGN MDL HPH ' +
-  'DEL BOM BLR MAA HYD CCU MLE CMB KTM DAC ' +
-  'ALA TAS UBN ULN FRU TSE GYD VVO SVO DME LED KHV IKT ' +
-  'SYD MEL BNE PER AKL CHC GUM SPN CNS ROR NAN ' +
-  'LAX SFO SEA PDX LAS JFK EWR ORD ATL DFW IAD IAH BOS MIA YVR YYZ HNL ANC SLC DTW MSP SAN PHX DEN YUL ' +
-  'LHR LGW CDG FRA AMS FCO MXP MAD BCN ZRH VIE PRG BUD IST WAW LIS VCE CPH ARN HEL ATH MUC BRU DUB OSL ' +
-  'DXB DOH AUH CAI NBO JNB TLV RUH JED BAH KWI AMM'
+  // China, Mongolia
+  'CAN CGO CGQ CKG CSX CTU DLC DYG FOC HFE HGH HKG HRB KMG KWE LHW MDG MFM NKG NNG PEK PVG SHA SHE SYX SZX TAO TFU TNA TSN TXN TYN UBN ULN URC WEH WUH XIY XMN YNJ YNZ ' +
+  // Russia
+  'ALA BSZ GYD IKT KHV LED NVI PKC SVO TAS VVO ' +
+  // South East Asia
+  'BKI BKK CEB CEI CGK CNX CRK CXR DAD DLI DMK DPS HAN HKT HPH KBV KHH KTI KUL LGK LPQ MNL PEN PKZ PNH PQC RGN RMQ SGN SIN TPE UTP VDO VTE ' +
+  // Japan
+  'AKJ AOJ CTS FSZ FUK HKD HND KIJ KIX KKJ KMI KMJ KMQ KOJ KUH MMB MMJ NGO NGS NRT OIT OKA OKJ SDJ SHI SYO TOY UBJ UKB RJCJ ' +
+  // South Pacific, Oceania
+  'AKL BNE CHC CNS GUM MEL NAN ROR SPN SYD ' +
+  // Europe, North Atlantic
+  'AMS ARN ATH BCN BRU BSL BUD CDG CPH EVN FCO FRA GLA GVA HEL IST LGW LHR LIS MAD MLH MRS MUC MXP ORY OSL PRG RIX SCQ TBS VCE VIE WAW ZAG ZAZ ZRH ' +
+  // ME Asia, Africa
+  'ADD AMM AUH BEY BOM CAI CMB DAC DEL DWC DXB EBB KTM MAA MLE NBO RUH TLV ' +
+  // North America, Polar
+  'ANC ATL BHM BOS DFW EIL EWR FAI HNL IAD IAH ITO JFK KTN LAS LAX LCK MIA MSP ONT ORD PDX RFD SEA SFO SUU YEG YHZ YQB YUL YVR YWG YYC YYZ ' +
+  // CS America
+  'BOG CBB GDL GIG GRU LIM SCL TLC UIO VCP'
 ).split(/\s+/));
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
